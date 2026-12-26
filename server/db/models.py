@@ -31,6 +31,11 @@ class Job(Base):
         nullable=False,
         default="queued",
     )
+    worker_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    lease_token: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
