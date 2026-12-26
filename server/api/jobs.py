@@ -1,8 +1,10 @@
 from typing import Any
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.orm import Session
 
+from server.db.session import get_db
 from server.services.job_service import create_job
 
 router = APIRouter()
@@ -42,7 +44,10 @@ class JobSubmitResponse(BaseModel):
     response_model=JobSubmitResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:
-    """Validate and queue a new background job."""
-    job = create_job(task_name=request.task, payload=request.payload)
-    return JobSubmitResponse(job_id=job["id"], status=job["status"])
+def submit_job(
+    request: JobSubmitRequest,
+    db: Session = Depends(get_db),
+) -> JobSubmitResponse:
+    """Validate and persist a new queued background job."""
+    job = create_job(db=db, task_name=request.task, payload=request.payload)
+    return JobSubmitResponse(job_id=str(job.id), status=job.status)
