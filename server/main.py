@@ -12,5 +12,5 @@ app.include_router(jobs_router)
 
 @app.get("/health")
 def health_check() -> dict[str, str]:
-    """Quick check to verify the Relay server is running."""
+    """Quick check to verify the Squid server is running."""
     return {"status": "ok"}

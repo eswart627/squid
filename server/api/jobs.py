@@ -40,7 +40,7 @@ class JobSubmitRequest(BaseModel):
 
 
 class JobSubmitResponse(BaseModel):
-    """Shape of the JSON body Relay returns when a job is accepted."""
+    """Shape of the JSON body Squid returns when a job is accepted."""
 
     job_id: str
     status: str

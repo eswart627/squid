@@ -5,21 +5,21 @@ import httpx
 from redis import Redis
 from redis.exceptions import ResponseError
 
-from relay.registry import TaskHandler, TaskNotRegisteredError, TaskRegistry
+from squid.registry import TaskHandler, TaskNotRegisteredError, TaskRegistry
 
 
 class Worker:
-    """Customer-side worker process that claims and executes Relay jobs."""
+    """Customer-side worker process that claims and executes Squid jobs."""
 
     def __init__(
         self,
-        relay_url: str,
+        squid_url: str,
         redis_url: str,
         stream_name: str = "jobs",
         group_name: str = "workers",
         worker_id: str | None = None,
     ) -> None:
-        self.relay_url = relay_url.rstrip("/")
+        self.squid_url = squid_url.rstrip("/")
         self.stream_name = stream_name
         self.group_name = group_name
         self.worker_id = worker_id or f"worker-{uuid4().hex[:8]}"
@@ -54,7 +54,7 @@ class Worker:
         entry_id: str,
         fields: dict[str, str],
     ) -> None:
-        """Claim a single dispatched job from Relay and execute its local handler."""
+        """Claim a single dispatched job from Squid and execute its local handler."""
         job_id = fields.get("job_id")
         if not job_id:
             print(f"[{self.worker_id}] Skipping malformed entry {entry_id}: {fields}")
@@ -62,7 +62,7 @@ class Worker:
             return
 
         response = http.post(
-            f"{self.relay_url}/jobs/{job_id}/claim",
+            f"{self.squid_url}/jobs/{job_id}/claim",
             json={"worker_id": self.worker_id},
         )
         if response.status_code in (404, 409):

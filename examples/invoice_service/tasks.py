@@ -1,7 +1,7 @@
-from relay import Worker
+from squid import Worker
 
 worker = Worker(
-    relay_url="http://127.0.0.1:8000",
+    squid_url="http://127.0.0.1:8000",
     redis_url="redis://localhost:6379/0",
 )
 
