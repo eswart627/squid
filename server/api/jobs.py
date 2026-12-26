@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from server.db.session import get_db
+from server.services.dispatch_service import dispatch_job
 from server.services.job_service import create_job
 
 router = APIRouter()
@@ -48,6 +49,9 @@ def submit_job(
     request: JobSubmitRequest,
     db: Session = Depends(get_db),
 ) -> JobSubmitResponse:
-    """Validate and persist a new queued background job."""
+    """Validate, persist, and dispatch a new queued background job."""
+    # Step 1: Persist durably in PostgreSQL first.
     job = create_job(db=db, task_name=request.task, payload=request.payload)
+    # Step 2: Publish only job_id to Redis Streams (note: dual-write gap fixed in Stage 9).
+    dispatch_job(str(job.id))
     return JobSubmitResponse(job_id=str(job.id), status=job.status)

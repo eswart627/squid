@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env")
 
     database_url: str
+    redis_url: str
+    redis_stream_name: str = "jobs"
 
 
 settings = Settings()
