@@ -1,5 +1,6 @@
 import inspect
 import json
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -99,6 +100,46 @@ class Worker:
             f"(status={response.json()['status']})"
         )
 
+    def _start_heartbeat(
+        self,
+        job_id: str,
+        lease_token: str,
+        lease_duration_seconds: int,
+    ) -> tuple[threading.Event, threading.Event, threading.Thread]:
+        """Run a daemon thread that extends the lease while the task executes."""
+        stop_event = threading.Event()
+        lease_lost_event = threading.Event()
+        interval = max(1.0, lease_duration_seconds / 3.0)
+
+        def _beat() -> None:
+            with httpx.Client(timeout=5.0) as hb_http:
+                while not stop_event.wait(interval):
+                    try:
+                        resp = hb_http.post(
+                            f"{self.squid_url}/jobs/{job_id}/heartbeat",
+                            json={"lease_token": lease_token},
+                        )
+                    except httpx.RequestError as exc:
+                        print(
+                            f"[{self.worker_id}] Heartbeat error for job {job_id}: {exc!r}"
+                        )
+                        continue
+                    if resp.status_code in (404, 409):
+                        print(
+                            f"[{self.worker_id}] Lost lease for job {job_id} "
+                            f"({resp.status_code}). Stopping heartbeats."
+                        )
+                        lease_lost_event.set()
+                        return
+
+        thread = threading.Thread(
+            target=_beat,
+            name=f"heartbeat-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+        return stop_event, lease_lost_event, thread
+
     def _execute_claimed_job(
         self,
         http: httpx.Client,
@@ -108,6 +149,7 @@ class Worker:
         task_name = claimed["task"]
         payload = claimed["payload"]
         lease_token = claimed["lease_token"]
+        lease_duration = int(claimed.get("lease_duration_seconds", 30))
         result_key = claimed["result_key"]
         result_upload_url = claimed["result_upload_url"]
         ctx = JobContext(
@@ -129,6 +171,11 @@ class Worker:
             return
 
         print(f"[{self.worker_id}] Executing job {job_id} ({task_name})")
+        stop_event, lease_lost_event, hb_thread = self._start_heartbeat(
+            job_id,
+            lease_token,
+            lease_duration,
+        )
         try:
             result = self._invoke_handler(handler, payload, ctx)
         except NonRetryableError as exc:
@@ -149,6 +196,16 @@ class Worker:
                 job_id,
                 "fail",
                 {"lease_token": lease_token, "error": error_text, "retryable": True},
+            )
+            return
+        finally:
+            stop_event.set()
+            hb_thread.join(timeout=2.0)
+
+        if lease_lost_event.is_set():
+            print(
+                f"[{self.worker_id}] Job {job_id} finished after lease was lost; "
+                "skipping result upload."
             )
             return
 

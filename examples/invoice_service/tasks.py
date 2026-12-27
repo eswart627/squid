@@ -1,3 +1,5 @@
+import time
+
 from squid import JobContext, NonRetryableError, Worker
 
 # Only squid_url is needed! No Redis credentials, no S3 keys, no boto3.
@@ -35,6 +37,15 @@ def flaky_report(payload: dict, ctx: JobContext) -> dict:
 @worker.task("orders.bad_input")
 def bad_input(payload: dict) -> dict:
     raise NonRetryableError(f"Permanent bad payload: {payload}")
+
+
+@worker.task("orders.slow_task")
+def slow_task(payload: dict, ctx: JobContext) -> dict:
+    seconds = float(payload.get("sleep_seconds", 12))
+    print(f"[job {ctx.job_id}] Slow task sleeping for {seconds}s...")
+    time.sleep(seconds)
+    print(f"[job {ctx.job_id}] Slow task finished!")
+    return {"slept_seconds": seconds, "job_id": ctx.job_id}
 
 
 if __name__ == "__main__":

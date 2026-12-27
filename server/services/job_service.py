@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from server.core.config import settings
 from server.db.models import Job, JobAttempt
 from server.services.retry_service import calculate_backoff_seconds
 
@@ -75,12 +76,14 @@ def claim_job(
     """
     now = datetime.now(timezone.utc)
     lease_token = uuid4()
+    lease_expires_at = now + timedelta(seconds=settings.lease_duration_seconds)
     values: dict[str, Any] = {
         "status": "running",
         "attempts": Job.attempts + 1,
         "next_retry_at": None,
         "worker_id": worker_id,
         "lease_token": lease_token,
+        "lease_expires_at": lease_expires_at,
     }
     if stream_entry_id is not None:
         values["stream_entry_id"] = stream_entry_id
@@ -125,6 +128,29 @@ def _raise_missing_or_lease_error(db: Session, job_id: UUID, action: str) -> Non
     raise JobLeaseError(f"Invalid lease_token for job {job_id}")
 
 
+def heartbeat_job(db: Session, job_id: UUID, lease_token: UUID) -> Job:
+    """Extend a running job's lease deadline if the worker holds the valid lease."""
+    now = datetime.now(timezone.utc)
+    new_expiry = now + timedelta(seconds=settings.lease_duration_seconds)
+    stmt = (
+        update(Job)
+        .where(
+            Job.id == job_id,
+            Job.status == "running",
+            Job.lease_token == lease_token,
+        )
+        .values(lease_expires_at=new_expiry)
+        .returning(Job)
+    )
+    job = db.execute(stmt).scalar_one_or_none()
+    if job is not None:
+        db.commit()
+        db.refresh(job)
+        return job
+
+    _raise_missing_or_lease_error(db, job_id, action="heartbeated")
+
+
 def complete_job(
     db: Session,
     job_id: UUID,
@@ -144,6 +170,7 @@ def complete_job(
         .values(
             status="succeeded",
             next_retry_at=None,
+            lease_expires_at=None,
             result_key=result_key,
             result_size_bytes=result_size_bytes,
             error=None,
@@ -198,6 +225,7 @@ def fail_job(
     )
 
     job.error = error
+    job.lease_expires_at = None
     if retryable and job.attempts < job.max_attempts:
         delay = calculate_backoff_seconds(job.attempts)
         job.status = "retry_wait"

@@ -31,6 +31,13 @@ class Job(Base):
             "next_retry_at",
             postgresql_where=text("status = 'retry_wait'"),
         ),
+        # Partial index: only tracks running jobs so crash recovery stays fast
+        # regardless of how many historical succeeded/failed rows exist.
+        Index(
+            "ix_jobs_lease_expired",
+            "lease_expires_at",
+            postgresql_where=text("status = 'running'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -69,6 +76,10 @@ class Job(Base):
     worker_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     lease_token: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
+        nullable=True,
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
         nullable=True,
     )
     stream_entry_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

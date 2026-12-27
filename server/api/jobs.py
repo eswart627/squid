@@ -22,6 +22,7 @@ from server.services.job_service import (
     create_job,
     fail_job,
     get_job,
+    heartbeat_job,
     list_job_attempts,
 )
 from server.storage.s3 import (
@@ -115,8 +116,23 @@ class JobClaimResponse(BaseModel):
     payload: dict[str, Any]
     payload_download_url: str | None = None
     lease_token: str
+    lease_expires_at: datetime | None = None
+    lease_duration_seconds: int
     result_key: str
     result_upload_url: str
+
+
+class JobHeartbeatRequest(BaseModel):
+    """Heartbeat sent by a worker to extend its active lease."""
+
+    lease_token: UUID
+
+
+class JobHeartbeatResponse(BaseModel):
+    """Updated lease deadline returned after a successful heartbeat."""
+
+    job_id: str
+    lease_expires_at: datetime
 
 
 class JobCompleteRequest(BaseModel):
@@ -199,6 +215,8 @@ def _build_claim_response(job: Job) -> JobClaimResponse:
         payload=job.payload,
         payload_download_url=payload_download_url,
         lease_token=str(job.lease_token),
+        lease_expires_at=job.lease_expires_at,
+        lease_duration_seconds=settings.lease_duration_seconds,
         result_key=res_key,
         result_upload_url=res_upload_url,
     )
@@ -372,6 +390,32 @@ def claim_job_endpoint(
         ) from exc
 
     return _build_claim_response(job)
+
+
+@router.post("/jobs/{job_id}/heartbeat", response_model=JobHeartbeatResponse)
+def heartbeat_job_endpoint(
+    job_id: UUID,
+    request: JobHeartbeatRequest,
+    db: Session = Depends(get_db),
+) -> JobHeartbeatResponse:
+    """Extend a running job's lease deadline if the worker holds the valid lease."""
+    try:
+        job = heartbeat_job(db=db, job_id=job_id, lease_token=request.lease_token)
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except JobLeaseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return JobHeartbeatResponse(
+        job_id=str(job.id),
+        lease_expires_at=job.lease_expires_at,
+    )
 
 
 @router.post("/jobs/{job_id}/complete", response_model=JobTransitionResponse)

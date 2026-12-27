@@ -25,5 +25,9 @@ class Settings(BaseSettings):
     retry_max_delay_seconds: float = 60.0
     retry_poll_interval_seconds: float = 1.0
 
+    # Lease & crash-recovery defaults.
+    lease_duration_seconds: int = 30
+    recovery_poll_interval_seconds: float = 2.0
+
 
 settings = Settings()
