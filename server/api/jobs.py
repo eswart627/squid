@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -20,6 +21,8 @@ from server.services.job_service import (
     complete_job,
     create_job,
     fail_job,
+    get_job,
+    list_job_attempts,
 )
 from server.storage.s3 import (
     create_presigned_download_url,
@@ -46,6 +49,12 @@ class JobSubmitRequest(BaseModel):
     payload_key: str | None = Field(
         default=None,
         description="Optional MinIO/S3 object key for a large input uploaded via /artifacts/upload-url",
+    )
+    max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description="Maximum execution attempts before permanently failing",
     )
 
     @field_validator("task")
@@ -111,10 +120,38 @@ class JobClaimResponse(BaseModel):
 
 
 class JobCompleteRequest(BaseModel):
-    """Report sent by a worker after uploading its result JSON to MinIO/S3."""
+    """Report sent by a worker when a task succeeds (result_key is optional for None returns)."""
 
     lease_token: UUID
-    result_key: str = Field(..., min_length=1)
+    result_key: str | None = Field(default=None, min_length=1)
+
+
+class JobStatusResponse(BaseModel):
+    """Current job state, retry metadata, error details, and fresh presigned result URL."""
+
+    job_id: str
+    task: str
+    status: str
+    attempts: int
+    max_attempts: int
+    next_retry_at: datetime | None = None
+    result_key: str | None = None
+    result_size_bytes: int | None = None
+    result_download_url: str | None = None
+    error: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class JobAttemptResponse(BaseModel):
+    """History record for a single execution attempt of a job."""
+
+    attempt_number: int
+    worker_id: str
+    status: str
+    error: str | None = None
+    started_at: datetime
+    finished_at: datetime | None = None
 
 
 class JobFailRequest(BaseModel):
@@ -122,6 +159,10 @@ class JobFailRequest(BaseModel):
 
     lease_token: UUID
     error: str = Field(..., min_length=1, description="Failure reason or exception text")
+    retryable: bool = Field(
+        default=True,
+        description="Whether Squid should schedule a retry if attempts remain",
+    )
 
     @field_validator("error")
     @classmethod
@@ -192,10 +233,75 @@ def submit_job(
         task_name=request.task,
         payload=request.payload,
         payload_key=request.payload_key,
+        max_attempts=request.max_attempts,
     )
     # Note: direct dispatch has a dual-write gap fixed by the transactional outbox in Stage 9.
     dispatch_job(str(job.id))
     return JobSubmitResponse(job_id=str(job.id), status=job.status)
+
+
+@router.get("/jobs/{job_id}", response_model=JobStatusResponse)
+def get_job_endpoint(
+    job_id: UUID,
+    db: Session = Depends(get_db),
+) -> JobStatusResponse:
+    """Return live job status, error info, and a fresh presigned result URL if succeeded."""
+    try:
+        job = get_job(db=db, job_id=job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    download_url = None
+    if job.status == "succeeded" and job.result_key:
+        download_url = create_presigned_download_url(
+            settings.s3_results_bucket,
+            job.result_key,
+        )
+
+    return JobStatusResponse(
+        job_id=str(job.id),
+        task=job.task_name,
+        status=job.status,
+        attempts=job.attempts,
+        max_attempts=job.max_attempts,
+        next_retry_at=job.next_retry_at,
+        result_key=job.result_key,
+        result_size_bytes=job.result_size_bytes,
+        result_download_url=download_url,
+        error=job.error,
+        created_at=job.created_at,
+        completed_at=job.completed_at,
+    )
+
+
+@router.get("/jobs/{job_id}/attempts", response_model=list[JobAttemptResponse])
+def list_job_attempts_endpoint(
+    job_id: UUID,
+    db: Session = Depends(get_db),
+) -> list[JobAttemptResponse]:
+    """Return every recorded execution attempt for a job, oldest first."""
+    try:
+        attempts = list_job_attempts(db=db, job_id=job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    return [
+        JobAttemptResponse(
+            attempt_number=attempt.attempt_number,
+            worker_id=attempt.worker_id,
+            status=attempt.status,
+            error=attempt.error,
+            started_at=attempt.started_at,
+            finished_at=attempt.finished_at,
+        )
+        for attempt in attempts
+    ]
 
 
 @router.post(
@@ -274,20 +380,22 @@ def complete_job_endpoint(
     request: JobCompleteRequest,
     db: Session = Depends(get_db),
 ) -> JobTransitionResponse:
-    """Verify the uploaded result artifact in MinIO/S3, commit Postgres, then XACK."""
-    expected_key = result_object_key(str(job_id), str(request.lease_token))
-    if request.result_key != expected_key:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"result_key does not match expected key '{expected_key}'",
-        )
+    """Verify optional result artifact in MinIO/S3, commit Postgres, then XACK."""
+    size_bytes: int | None = None
+    if request.result_key is not None:
+        expected_key = result_object_key(str(job_id), str(request.lease_token))
+        if request.result_key != expected_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"result_key does not match expected key '{expected_key}'",
+            )
 
-    size_bytes = get_object_size(settings.s3_results_bucket, request.result_key)
-    if size_bytes is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Result object '{request.result_key}' was not found in storage",
-        )
+        size_bytes = get_object_size(settings.s3_results_bucket, request.result_key)
+        if size_bytes is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Result object '{request.result_key}' was not found in storage",
+            )
 
     try:
         job = complete_job(
@@ -328,6 +436,7 @@ def fail_job_endpoint(
             job_id=job_id,
             lease_token=request.lease_token,
             error=request.error,
+            retryable=request.retryable,
         )
     except JobNotFoundError as exc:
         raise HTTPException(

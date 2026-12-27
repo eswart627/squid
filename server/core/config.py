@@ -20,5 +20,10 @@ class Settings(BaseSettings):
     s3_region: str = "us-east-1"
     s3_presign_expires_seconds: int = 900
 
+    # Retry scheduler defaults (exponential backoff with equal jitter).
+    retry_base_delay_seconds: float = 2.0
+    retry_max_delay_seconds: float = 60.0
+    retry_poll_interval_seconds: float = 1.0
+
 
 settings = Settings()

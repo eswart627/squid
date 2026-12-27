@@ -11,6 +11,10 @@ import httpx
 from squid.registry import TaskHandler, TaskNotRegisteredError, TaskRegistry
 
 
+class NonRetryableError(Exception):
+    """Raise from a task handler when retrying cannot fix the failure."""
+
+
 @dataclass(frozen=True)
 class JobContext:
     """Execution metadata passed to handlers that accept a second parameter."""
@@ -115,18 +119,28 @@ class Worker:
         try:
             handler = self.registry.get(task_name)
         except TaskNotRegisteredError as exc:
-            print(f"[{self.worker_id}] Job {job_id} failed: {exc}")
+            print(f"[{self.worker_id}] Job {job_id} failed permanently: {exc}")
             self._report(
                 http,
                 job_id,
                 "fail",
-                {"lease_token": lease_token, "error": str(exc)},
+                {"lease_token": lease_token, "error": str(exc), "retryable": False},
             )
             return
 
         print(f"[{self.worker_id}] Executing job {job_id} ({task_name})")
         try:
             result = self._invoke_handler(handler, payload, ctx)
+        except NonRetryableError as exc:
+            error_text = f"{type(exc).__name__}: {exc}"
+            print(f"[{self.worker_id}] Job {job_id} failed permanently: {error_text}")
+            self._report(
+                http,
+                job_id,
+                "fail",
+                {"lease_token": lease_token, "error": error_text, "retryable": False},
+            )
+            return
         except Exception as exc:
             error_text = f"{type(exc).__name__}: {exc}"
             print(f"[{self.worker_id}] Job {job_id} raised an error: {error_text}")
@@ -134,7 +148,17 @@ class Worker:
                 http,
                 job_id,
                 "fail",
-                {"lease_token": lease_token, "error": error_text},
+                {"lease_token": lease_token, "error": error_text, "retryable": True},
+            )
+            return
+
+        # Skip uploading when the handler returns None (fire-and-forget tasks).
+        if result is None:
+            self._report(
+                http,
+                job_id,
+                "complete",
+                {"lease_token": lease_token, "result_key": None},
             )
             return
 
@@ -154,7 +178,7 @@ class Worker:
                 http,
                 job_id,
                 "fail",
-                {"lease_token": lease_token, "error": error_text},
+                {"lease_token": lease_token, "error": error_text, "retryable": True},
             )
             return
 

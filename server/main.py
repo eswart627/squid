@@ -1,19 +1,27 @@
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.concurrency import run_in_threadpool
 
 from server.api.artifacts import router as artifacts_router
 from server.api.jobs import router as jobs_router
+from server.services.retry_service import retry_scheduler_loop
 from server.storage.s3 import ensure_buckets
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Run one-time startup setup before accepting requests."""
+    """Run one-time startup setup and manage background scheduler tasks."""
     await run_in_threadpool(ensure_buckets)
-    yield
+    retry_task = asyncio.create_task(retry_scheduler_loop())
+    try:
+        yield
+    finally:
+        retry_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await retry_task
 
 
 app = FastAPI(
