@@ -1,30 +1,41 @@
+import inspect
+import json
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 from uuid import uuid4
 
 import httpx
-from redis import Redis
-from redis.exceptions import ResponseError
 
 from squid.registry import TaskHandler, TaskNotRegisteredError, TaskRegistry
 
 
+@dataclass(frozen=True)
+class JobContext:
+    """Execution metadata passed to handlers that accept a second parameter."""
+
+    job_id: str
+    task: str
+    payload_download_url: str | None = None
+
+
 class Worker:
-    """Customer-side worker process that claims and executes Squid jobs."""
+    """Customer-side worker process that pulls and executes Squid jobs over HTTP.
+
+    Workers need ONLY `squid_url` — no Redis credentials, no S3 keys, no boto3.
+    """
 
     def __init__(
         self,
         squid_url: str,
-        redis_url: str,
-        stream_name: str = "jobs",
-        group_name: str = "workers",
         worker_id: str | None = None,
+        poll_wait_seconds: int = 5,
     ) -> None:
         self.squid_url = squid_url.rstrip("/")
-        self.stream_name = stream_name
-        self.group_name = group_name
         self.worker_id = worker_id or f"worker-{uuid4().hex[:8]}"
+        self.poll_wait_seconds = poll_wait_seconds
         self.registry = TaskRegistry()
-        self.redis = Redis.from_url(redis_url, decode_responses=True)
 
     def task(self, name: str) -> Callable[[TaskHandler], TaskHandler]:
         """Decorator that registers a local Python function under a task name."""
@@ -35,85 +46,161 @@ class Worker:
 
         return decorator
 
-    def ensure_consumer_group(self) -> None:
-        """Create the Redis consumer group if it does not already exist."""
-        try:
-            self.redis.xgroup_create(
-                name=self.stream_name,
-                groupname=self.group_name,
-                id="0",
-                mkstream=True,
-            )
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+    def _invoke_handler(
+        self,
+        handler: TaskHandler,
+        payload: dict[str, Any],
+        ctx: JobContext,
+    ) -> Any:
+        param_count = len(inspect.signature(handler).parameters)
+        if param_count >= 2:
+            return handler(payload, ctx)
+        return handler(payload)
 
-    def process_message(
+    def _report(
         self,
         http: httpx.Client,
-        entry_id: str,
-        fields: dict[str, str],
+        job_id: str,
+        endpoint: str,
+        body: dict[str, Any],
     ) -> None:
-        """Claim a single dispatched job from Squid and execute its local handler."""
-        job_id = fields.get("job_id")
-        if not job_id:
-            print(f"[{self.worker_id}] Skipping malformed entry {entry_id}: {fields}")
-            self.redis.xack(self.stream_name, self.group_name, entry_id)
+        try:
+            response = http.post(
+                f"{self.squid_url}/jobs/{job_id}/{endpoint}",
+                json=body,
+            )
+        except httpx.RequestError as exc:
+            print(
+                f"[{self.worker_id}] Network error reporting {endpoint} for "
+                f"job {job_id}: {exc!r}"
+            )
             return
 
-        response = http.post(
-            f"{self.squid_url}/jobs/{job_id}/claim",
-            json={"worker_id": self.worker_id},
-        )
         if response.status_code in (404, 409):
             print(
-                f"[{self.worker_id}] Skipping job {job_id} "
+                f"[{self.worker_id}] Could not report {endpoint} for job {job_id} "
                 f"({response.status_code}: {response.json().get('detail')})"
             )
-            self.redis.xack(self.stream_name, self.group_name, entry_id)
             return
 
-        response.raise_for_status()
-        claimed = response.json()
+        if response.is_error:
+            print(
+                f"[{self.worker_id}] Server error reporting {endpoint} for "
+                f"job {job_id} ({response.status_code}: {response.text})"
+            )
+            return
+
+        print(
+            f"[{self.worker_id}] Job {job_id} reported '{endpoint}' "
+            f"(status={response.json()['status']})"
+        )
+
+    def _execute_claimed_job(
+        self,
+        http: httpx.Client,
+        claimed: dict[str, Any],
+    ) -> None:
+        job_id = claimed["job_id"]
         task_name = claimed["task"]
         payload = claimed["payload"]
+        lease_token = claimed["lease_token"]
+        result_key = claimed["result_key"]
+        result_upload_url = claimed["result_upload_url"]
+        ctx = JobContext(
+            job_id=job_id,
+            task=task_name,
+            payload_download_url=claimed.get("payload_download_url"),
+        )
 
         try:
             handler = self.registry.get(task_name)
         except TaskNotRegisteredError as exc:
             print(f"[{self.worker_id}] Job {job_id} failed: {exc}")
+            self._report(
+                http,
+                job_id,
+                "fail",
+                {"lease_token": lease_token, "error": str(exc)},
+            )
             return
 
         print(f"[{self.worker_id}] Executing job {job_id} ({task_name})")
         try:
-            result = handler(payload)
+            result = self._invoke_handler(handler, payload, ctx)
         except Exception as exc:
-            print(f"[{self.worker_id}] Job {job_id} raised an error: {exc!r}")
+            error_text = f"{type(exc).__name__}: {exc}"
+            print(f"[{self.worker_id}] Job {job_id} raised an error: {error_text}")
+            self._report(
+                http,
+                job_id,
+                "fail",
+                {"lease_token": lease_token, "error": error_text},
+            )
             return
 
-        # Stage 5 will POST this result to /jobs/{job_id}/complete and call XACK
-        # only after PostgreSQL confirms the durable write.
-        print(f"[{self.worker_id}] Job {job_id} finished locally with result: {result}")
+        # Upload result JSON directly to MinIO/S3 via the presigned PUT URL.
+        try:
+            encoded = json.dumps(result).encode("utf-8")
+            upload_resp = http.put(
+                result_upload_url,
+                content=encoded,
+                headers={"Content-Type": "application/json"},
+            )
+            upload_resp.raise_for_status()
+        except Exception as exc:
+            error_text = f"Result upload failed: {type(exc).__name__}: {exc}"
+            print(f"[{self.worker_id}] Job {job_id} failed: {error_text}")
+            self._report(
+                http,
+                job_id,
+                "fail",
+                {"lease_token": lease_token, "error": error_text},
+            )
+            return
 
-    def run(self, block_ms: int = 5000) -> None:
-        """Start listening to the Redis Stream and executing claimed jobs."""
-        self.ensure_consumer_group()
-        print(
-            f"[{self.worker_id}] Started. stream='{self.stream_name}' "
-            f"group='{self.group_name}' tasks={self.registry.list_tasks()}"
+        # Tell Squid only the result_key; Squid verifies HEAD in MinIO, commits PG, then XACKs.
+        self._report(
+            http,
+            job_id,
+            "complete",
+            {"lease_token": lease_token, "result_key": result_key},
         )
-        with httpx.Client(timeout=10.0) as http:
+
+    def run(self) -> None:
+        """Long-poll Squid over HTTP and execute claimed jobs."""
+        print(
+            f"[{self.worker_id}] Started. squid_url='{self.squid_url}' "
+            f"tasks={self.registry.list_tasks()}"
+        )
+        # Read timeout exceeds poll_wait_seconds so normal long-polls don't time out.
+        timeout = httpx.Timeout(timeout=self.poll_wait_seconds + 15.0)
+        with httpx.Client(timeout=timeout) as http:
             try:
                 while True:
-                    streams = self.redis.xreadgroup(
-                        groupname=self.group_name,
-                        consumername=self.worker_id,
-                        streams={self.stream_name: ">"},
-                        count=1,
-                        block=block_ms,
-                    )
-                    for _stream, entries in streams:
-                        for entry_id, fields in entries:
-                            self.process_message(http, entry_id, fields)
+                    try:
+                        response = http.post(
+                            f"{self.squid_url}/workers/poll",
+                            json={
+                                "worker_id": self.worker_id,
+                                "wait_seconds": self.poll_wait_seconds,
+                            },
+                        )
+                    except httpx.RequestError as exc:
+                        print(f"[{self.worker_id}] Poll error: {exc!r}. Retrying in 2s...")
+                        time.sleep(2)
+                        continue
+
+                    if response.status_code == 204:
+                        continue
+
+                    if response.is_error:
+                        print(
+                            f"[{self.worker_id}] Poll failed ({response.status_code}). "
+                            "Retrying in 2s..."
+                        )
+                        time.sleep(2)
+                        continue
+
+                    self._execute_claimed_job(http, response.json())
             except KeyboardInterrupt:
                 print(f"\n[{self.worker_id}] Shutting down.")

@@ -1,9 +1,7 @@
 from squid import Worker
 
-worker = Worker(
-    squid_url="http://127.0.0.1:8000",
-    redis_url="redis://localhost:6379/0",
-)
+# Only squid_url is needed! No Redis credentials, no S3 keys, no boto3.
+worker = Worker(squid_url="http://127.0.0.1:8000")
 
 
 @worker.task("orders.generate_invoice")

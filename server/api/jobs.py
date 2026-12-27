@@ -1,24 +1,38 @@
+import asyncio
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from server.db.session import get_db
+from server.core.config import settings
+from server.db.models import Job
+from server.db.session import SessionLocal, get_db
+from server.queue.redis_streams import ack_job, ensure_consumer_group, read_next_job
 from server.services.dispatch_service import dispatch_job
 from server.services.job_service import (
+    JobLeaseError,
     JobNotClaimableError,
     JobNotFoundError,
     claim_job,
+    complete_job,
     create_job,
+    fail_job,
+)
+from server.storage.s3 import (
+    create_presigned_download_url,
+    create_presigned_upload_url,
+    get_object_size,
+    result_object_key,
 )
 
 router = APIRouter()
 
 
 class JobSubmitRequest(BaseModel):
-    """Shape of the JSON body a client must send to POST /jobs."""
+    """Shape of the JSON body a client sends to POST /jobs."""
 
     task: str = Field(
         ...,
@@ -27,7 +41,11 @@ class JobSubmitRequest(BaseModel):
     )
     payload: dict[str, Any] = Field(
         default_factory=dict,
-        description="JSON input data for the task",
+        description="Small JSON input data for the task",
+    )
+    payload_key: str | None = Field(
+        default=None,
+        description="Optional MinIO/S3 object key for a large input uploaded via /artifacts/upload-url",
     )
 
     @field_validator("task")
@@ -46,8 +64,28 @@ class JobSubmitResponse(BaseModel):
     status: str
 
 
+class WorkerPollRequest(BaseModel):
+    """Request body sent by a worker long-polling POST /workers/poll."""
+
+    worker_id: str = Field(..., min_length=1, description="Unique worker identifier")
+    wait_seconds: int = Field(
+        default=5,
+        ge=1,
+        le=30,
+        description="Maximum seconds to wait for a job before returning 204",
+    )
+
+    @field_validator("worker_id")
+    @classmethod
+    def worker_id_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("worker_id must not be blank")
+        return cleaned
+
+
 class JobClaimRequest(BaseModel):
-    """Shape of the JSON body a worker sends to claim a job."""
+    """Shape of the JSON body a worker sends to claim a specific job."""
 
     worker_id: str = Field(..., min_length=1, description="Unique worker identifier")
 
@@ -61,12 +99,82 @@ class JobClaimRequest(BaseModel):
 
 
 class JobClaimResponse(BaseModel):
-    """Job details and lease token returned to the claiming worker."""
+    """Job details, lease token, and presigned artifact URLs for the worker."""
 
     job_id: str
     task: str
     payload: dict[str, Any]
+    payload_download_url: str | None = None
     lease_token: str
+    result_key: str
+    result_upload_url: str
+
+
+class JobCompleteRequest(BaseModel):
+    """Report sent by a worker after uploading its result JSON to MinIO/S3."""
+
+    lease_token: UUID
+    result_key: str = Field(..., min_length=1)
+
+
+class JobFailRequest(BaseModel):
+    """Report sent by a worker when a task fails."""
+
+    lease_token: UUID
+    error: str = Field(..., min_length=1, description="Failure reason or exception text")
+
+    @field_validator("error")
+    @classmethod
+    def error_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("error must not be blank")
+        return cleaned
+
+
+class JobTransitionResponse(BaseModel):
+    """Updated job status returned after complete/fail transitions."""
+
+    job_id: str
+    status: str
+
+
+def _build_claim_response(job: Job) -> JobClaimResponse:
+    payload_download_url = None
+    if job.payload_key:
+        payload_download_url = create_presigned_download_url(
+            settings.s3_inputs_bucket,
+            job.payload_key,
+        )
+    res_key = result_object_key(str(job.id), str(job.lease_token))
+    res_upload_url = create_presigned_upload_url(
+        settings.s3_results_bucket,
+        res_key,
+        content_type="application/json",
+    )
+    return JobClaimResponse(
+        job_id=str(job.id),
+        task=job.task_name,
+        payload=job.payload,
+        payload_download_url=payload_download_url,
+        lease_token=str(job.lease_token),
+        result_key=res_key,
+        result_upload_url=res_upload_url,
+    )
+
+
+def _claim_from_poll(job_id: UUID, worker_id: str, entry_id: str) -> JobClaimResponse:
+    db = SessionLocal()
+    try:
+        job = claim_job(
+            db=db,
+            job_id=job_id,
+            worker_id=worker_id,
+            stream_entry_id=entry_id,
+        )
+        return _build_claim_response(job)
+    finally:
+        db.close()
 
 
 @router.post(
@@ -79,11 +187,62 @@ def submit_job(
     db: Session = Depends(get_db),
 ) -> JobSubmitResponse:
     """Validate, persist, and dispatch a new queued background job."""
-    # Step 1: Persist durably in PostgreSQL first.
-    job = create_job(db=db, task_name=request.task, payload=request.payload)
-    # Step 2: Publish only job_id to Redis Streams (note: dual-write gap fixed in Stage 9).
+    job = create_job(
+        db=db,
+        task_name=request.task,
+        payload=request.payload,
+        payload_key=request.payload_key,
+    )
+    # Note: direct dispatch has a dual-write gap fixed by the transactional outbox in Stage 9.
     dispatch_job(str(job.id))
     return JobSubmitResponse(job_id=str(job.id), status=job.status)
+
+
+@router.post(
+    "/workers/poll",
+    response_model=JobClaimResponse,
+    responses={204: {"description": "No job available before timeout"}},
+)
+async def poll_next_job(request: WorkerPollRequest) -> JobClaimResponse | Response:
+    """Asynchronously wait on Redis Streams and atomically claim the next job.
+
+    Using `async def` + `redis.asyncio` holds zero threads and zero Postgres
+    connections while workers sit idle waiting for work.
+    """
+    await ensure_consumer_group()
+    deadline = asyncio.get_running_loop().time() + request.wait_seconds
+
+    while True:
+        remaining_ms = int((deadline - asyncio.get_running_loop().time()) * 1000)
+        if remaining_ms <= 0:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+        entry = await read_next_job(request.worker_id, block_ms=remaining_ms)
+        if entry is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+        entry_id, fields = entry
+        raw_job_id = fields.get("job_id")
+        if not raw_job_id:
+            await run_in_threadpool(ack_job, entry_id)
+            continue
+
+        try:
+            job_id = UUID(raw_job_id)
+        except ValueError:
+            await run_in_threadpool(ack_job, entry_id)
+            continue
+
+        try:
+            return await run_in_threadpool(
+                _claim_from_poll,
+                job_id,
+                request.worker_id,
+                entry_id,
+            )
+        except (JobNotFoundError, JobNotClaimableError):
+            await run_in_threadpool(ack_job, entry_id)
+            continue
 
 
 @router.post("/jobs/{job_id}/claim", response_model=JobClaimResponse)
@@ -92,7 +251,7 @@ def claim_job_endpoint(
     request: JobClaimRequest,
     db: Session = Depends(get_db),
 ) -> JobClaimResponse:
-    """Atomically claim a queued job on behalf of a worker."""
+    """Atomically claim a specific queued job by ID (useful for testing/direct claims)."""
     try:
         job = claim_job(db=db, job_id=job_id, worker_id=request.worker_id)
     except JobNotFoundError as exc:
@@ -106,9 +265,83 @@ def claim_job_endpoint(
             detail=str(exc),
         ) from exc
 
-    return JobClaimResponse(
-        job_id=str(job.id),
-        task=job.task_name,
-        payload=job.payload,
-        lease_token=str(job.lease_token),
-    )
+    return _build_claim_response(job)
+
+
+@router.post("/jobs/{job_id}/complete", response_model=JobTransitionResponse)
+def complete_job_endpoint(
+    job_id: UUID,
+    request: JobCompleteRequest,
+    db: Session = Depends(get_db),
+) -> JobTransitionResponse:
+    """Verify the uploaded result artifact in MinIO/S3, commit Postgres, then XACK."""
+    expected_key = result_object_key(str(job_id), str(request.lease_token))
+    if request.result_key != expected_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"result_key does not match expected key '{expected_key}'",
+        )
+
+    size_bytes = get_object_size(settings.s3_results_bucket, request.result_key)
+    if size_bytes is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Result object '{request.result_key}' was not found in storage",
+        )
+
+    try:
+        job = complete_job(
+            db=db,
+            job_id=job_id,
+            lease_token=request.lease_token,
+            result_key=request.result_key,
+            result_size_bytes=size_bytes,
+        )
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except JobLeaseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    # Acknowledge Redis ONLY after PostgreSQL durably commits completion.
+    if job.stream_entry_id:
+        ack_job(job.stream_entry_id)
+
+    return JobTransitionResponse(job_id=str(job.id), status=job.status)
+
+
+@router.post("/jobs/{job_id}/fail", response_model=JobTransitionResponse)
+def fail_job_endpoint(
+    job_id: UUID,
+    request: JobFailRequest,
+    db: Session = Depends(get_db),
+) -> JobTransitionResponse:
+    """Persist a job error if the lease matches, commit Postgres, then XACK."""
+    try:
+        job = fail_job(
+            db=db,
+            job_id=job_id,
+            lease_token=request.lease_token,
+            error=request.error,
+        )
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except JobLeaseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    # Acknowledge Redis ONLY after PostgreSQL durably commits failure.
+    if job.stream_entry_id:
+        ack_job(job.stream_entry_id)
+
+    return JobTransitionResponse(job_id=str(job.id), status=job.status)

@@ -9,6 +9,16 @@ class Settings(BaseSettings):
     database_url: str
     redis_url: str
     redis_stream_name: str = "jobs"
+    redis_consumer_group: str = "workers"
+
+    # S3-compatible object storage (MinIO locally; S3 / R2 / GCS in production).
+    s3_endpoint_url: str = "http://localhost:9000"
+    s3_access_key: str
+    s3_secret_key: str
+    s3_inputs_bucket: str = "squid-inputs"
+    s3_results_bucket: str = "squid-results"
+    s3_region: str = "us-east-1"
+    s3_presign_expires_seconds: int = 900
 
 
 settings = Settings()

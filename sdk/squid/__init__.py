@@ -1,4 +1,4 @@
 from squid.registry import TaskNotRegisteredError
-from squid.worker import Worker
+from squid.worker import JobContext, Worker
 
-__all__ = ["TaskNotRegisteredError", "Worker"]
+__all__ = ["JobContext", "TaskNotRegisteredError", "Worker"]
