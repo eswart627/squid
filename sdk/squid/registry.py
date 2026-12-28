@@ -1,7 +1,10 @@
 from collections.abc import Callable
 from typing import Any
 
-TaskHandler = Callable[[dict[str, Any]], Any]
+# Task handlers receive (payload) or (payload, ctx) and may return any JSON value or None.
+TaskHandler = (
+    Callable[[dict[str, Any]], Any] | Callable[[dict[str, Any], Any], Any]
+)
 
 
 class TaskNotRegisteredError(KeyError):

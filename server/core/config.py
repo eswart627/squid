@@ -29,5 +29,14 @@ class Settings(BaseSettings):
     lease_duration_seconds: int = 30
     recovery_poll_interval_seconds: float = 2.0
 
+    # Transactional outbox dispatcher interval.
+    outbox_poll_interval_seconds: float = 0.5
+
+    # Webhook delivery settings (secret is required with no hardcoded fallback).
+    webhook_signing_secret: str
+    webhook_timeout_seconds: float = 5.0
+    webhook_max_attempts: int = 5
+    webhook_poll_interval_seconds: float = 1.0
+
 
 settings = Settings()

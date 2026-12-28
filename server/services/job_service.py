@@ -6,8 +6,9 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from server.core.config import settings
-from server.db.models import Job, JobAttempt
+from server.db.models import Job, JobAttempt, OutboxEvent, WebhookDelivery
 from server.services.retry_service import calculate_backoff_seconds
+from server.services.webhook_service import enqueue_webhook_delivery
 
 
 class JobNotFoundError(Exception):
@@ -28,17 +29,23 @@ def create_job(
     payload: dict[str, Any],
     payload_key: str | None = None,
     max_attempts: int = 3,
+    webhook_url: str | None = None,
 ) -> Job:
-    """Create a new queued job row and persist it in PostgreSQL."""
+    """Create a queued job and its outbox dispatch event in one transaction."""
+    job_id = uuid4()
     job = Job(
+        id=job_id,
         task_name=task_name,
         payload=payload,
         payload_key=payload_key,
         status="queued",
         attempts=0,
         max_attempts=max_attempts,
+        webhook_url=webhook_url,
     )
+    outbox = OutboxEvent(event_type="job.dispatch", job_id=job_id)
     db.add(job)
+    db.add(outbox)
     db.commit()
     db.refresh(job)
     return job
@@ -59,6 +66,17 @@ def list_job_attempts(db: Session, job_id: UUID) -> list[JobAttempt]:
         select(JobAttempt)
         .where(JobAttempt.job_id == job_id)
         .order_by(JobAttempt.attempt_number)
+    )
+    return list(db.execute(stmt).scalars().all())
+
+
+def list_job_webhooks(db: Session, job_id: UUID) -> list[WebhookDelivery]:
+    """Return all recorded webhook deliveries for a job, oldest first."""
+    get_job(db, job_id)
+    stmt = (
+        select(WebhookDelivery)
+        .where(WebhookDelivery.job_id == job_id)
+        .order_by(WebhookDelivery.created_at)
     )
     return list(db.execute(stmt).scalars().all())
 
@@ -188,6 +206,7 @@ def complete_job(
             )
             .values(status="succeeded", finished_at=now)
         )
+        enqueue_webhook_delivery(db, job, "job.succeeded")
         db.commit()
         db.refresh(job)
         return job
@@ -234,6 +253,7 @@ def fail_job(
         job.status = "failed"
         job.next_retry_at = None
         job.completed_at = now
+        enqueue_webhook_delivery(db, job, "job.failed")
 
     db.commit()
     db.refresh(job)

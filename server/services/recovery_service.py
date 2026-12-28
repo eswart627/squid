@@ -10,6 +10,7 @@ from server.db.models import Job, JobAttempt
 from server.db.session import SessionLocal
 from server.queue.redis_streams import ack_job
 from server.services.retry_service import calculate_backoff_seconds
+from server.services.webhook_service import enqueue_webhook_delivery
 
 LEASE_EXPIRED_ERROR = "Lease expired (worker presumed dead)"
 
@@ -66,6 +67,7 @@ def recover_expired_leases(db: Session, batch_size: int = 50) -> list[str]:
             job.status = "failed"
             job.next_retry_at = None
             job.completed_at = now
+            enqueue_webhook_delivery(db, job, "job.failed")
 
         job.worker_id = None
         job.lease_token = None

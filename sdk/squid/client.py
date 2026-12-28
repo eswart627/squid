@@ -23,11 +23,14 @@ class SquidClient:
         task: str,
         payload: dict[str, Any] | None = None,
         payload_key: str | None = None,
+        webhook_url: str | None = None,
     ) -> str:
         """Submit a background job and return its job_id."""
         body: dict[str, Any] = {"task": task, "payload": payload or {}}
         if payload_key is not None:
             body["payload_key"] = payload_key
+        if webhook_url is not None:
+            body["webhook_url"] = webhook_url
 
         with httpx.Client(timeout=self.timeout) as http:
             response = http.post(f"{self.squid_url}/jobs", json=body)

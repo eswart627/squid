@@ -7,9 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from server.core.config import settings
-from server.db.models import Job
+from server.db.models import Job, OutboxEvent
 from server.db.session import SessionLocal
-from server.services.dispatch_service import dispatch_job
 
 
 def calculate_backoff_seconds(attempt_number: int) -> float:
@@ -22,10 +21,10 @@ def calculate_backoff_seconds(attempt_number: int) -> float:
 
 
 def requeue_due_retries(db: Session, batch_size: int = 50) -> list[str]:
-    """Move due retry_wait jobs back to queued and dispatch fresh Redis entries.
+    """Move due retry_wait jobs back to queued and enqueue outbox events atomically.
 
-    Uses the partial index `ix_jobs_retry_due` plus FOR UPDATE SKIP LOCKED so
-    multiple Squid server replicas never double-dispatch the same retry.
+    Both the status flip and the OutboxEvent insert commit inside one Postgres
+    transaction — the outbox dispatcher handles publishing to Redis safely.
     """
     now = datetime.now(timezone.utc)
     stmt = (
@@ -45,15 +44,12 @@ def requeue_due_retries(db: Session, batch_size: int = 50) -> list[str]:
         job.next_retry_at = None
         job.worker_id = None
         job.lease_token = None
+        job.lease_expires_at = None
         job.stream_entry_id = None
+        db.add(OutboxEvent(event_type="job.dispatch", job_id=job.id))
         job_ids.append(str(job.id))
 
     db.commit()
-
-    # Note: direct dispatch has a dual-write gap closed by Stage 9's outbox.
-    for job_id in job_ids:
-        dispatch_job(job_id)
-
     return job_ids
 
 
