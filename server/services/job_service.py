@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
@@ -135,7 +135,7 @@ def claim_job(
     )
 
 
-def _raise_missing_or_lease_error(db: Session, job_id: UUID, action: str) -> None:
+def _raise_missing_or_lease_error(db: Session, job_id: UUID, action: str) -> NoReturn:
     existing = db.get(Job, job_id)
     if existing is None:
         raise JobNotFoundError(f"Job {job_id} not found")

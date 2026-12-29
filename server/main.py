@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
@@ -18,7 +18,7 @@ from server.storage.s3 import ensure_buckets
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Run one-time startup setup, manage background loops, and close clients cleanly."""
     await run_in_threadpool(ensure_buckets)
     bg_tasks = [

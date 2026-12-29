@@ -255,6 +255,9 @@ def heartbeat_job_endpoint(
             detail=str(exc),
         ) from exc
 
+    if job.lease_expires_at is None:
+        raise RuntimeError(f"Heartbeat did not set lease_expires_at for job {job.id}")
+
     return JobHeartbeatResponse(
         job_id=str(job.id),
         lease_expires_at=job.lease_expires_at,
