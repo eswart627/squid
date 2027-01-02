@@ -68,8 +68,7 @@ def test_fail_job_transitions_and_webhook_staging() -> None:
         next_retry_at=None,
         completed_at=None,
         webhook_url="http://example.com/hook",
-        result_key=None,
-        result_size_bytes=None,
+        result=None,
     )
     db.execute.return_value.scalar_one_or_none.return_value = running
 
@@ -133,8 +132,7 @@ def test_recover_expired_leases_acks_after_commit() -> None:
         next_retry_at=None,
         completed_at=None,
         webhook_url=None,
-        result_key=None,
-        result_size_bytes=None,
+        result=None,
     )
     order: list[str] = []
     db = MagicMock()

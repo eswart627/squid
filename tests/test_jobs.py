@@ -71,8 +71,7 @@ def test_get_job_statuses(client: TestClient) -> None:
         attempts=0,
         max_attempts=3,
         next_retry_at=None,
-        result_key=None,
-        result_size_bytes=None,
+        result=None,
         error=None,
         created_at=now,
         completed_at=None,
@@ -80,30 +79,21 @@ def test_get_job_statuses(client: TestClient) -> None:
     with patch("server.api.jobs.get_job", return_value=queued):
         body = client.get(f"/jobs/{job_id}").json()
     assert body["status"] == "queued"
-    assert body["result_download_url"] is None
+    assert body["result"] is None
 
     succeeded = SimpleNamespace(
         **{
             **queued.__dict__,
             "status": "succeeded",
             "attempts": 1,
-            "result_key": f"jobs/{job_id}/lease.json",
-            "result_size_bytes": 46,
+            "result": {"invoice_id": "INV-1"},
             "completed_at": now,
         }
     )
-    with (
-        patch("server.api.jobs.get_job", return_value=succeeded),
-        patch(
-            "server.api.jobs.create_presigned_download_url",
-            return_value="http://minio.local/signed-get",
-        ) as mock_sign,
-    ):
+    with patch("server.api.jobs.get_job", return_value=succeeded):
         body = client.get(f"/jobs/{job_id}").json()
     assert body["status"] == "succeeded"
-    assert body["result_size_bytes"] == 46
-    assert body["result_download_url"] == "http://minio.local/signed-get"
-    mock_sign.assert_called_once()
+    assert body["result"] == {"invoice_id": "INV-1"}
 
     failed = SimpleNamespace(
         **{
@@ -118,7 +108,7 @@ def test_get_job_statuses(client: TestClient) -> None:
         body = client.get(f"/jobs/{job_id}").json()
     assert body["status"] == "failed"
     assert body["error"] == "boom"
-    assert body["result_download_url"] is None
+    assert body["result"] is None
 
 
 def test_list_job_attempts(client: TestClient) -> None:
@@ -174,18 +164,13 @@ def test_list_job_webhooks(client: TestClient) -> None:
     assert resp.json()[0]["status"] == "delivered"
 
 
-def test_artifact_upload_url(client: TestClient) -> None:
-    with patch(
-        "server.api.artifacts.create_presigned_upload_url",
-        return_value="http://minio.local/signed-put",
-    ):
+def test_submit_job_rejects_oversized_payload(client: TestClient) -> None:
+    huge = {"blob": "x" * 300_000}
+    with patch("server.api.jobs.create_job") as mock_create:
         resp = client.post(
-            "/artifacts/upload-url",
-            json={"filename": "../evil/report.pdf", "content_type": "application/pdf"},
+            "/jobs",
+            json={"task": "orders.generate_invoice", "payload": huge},
         )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["payload_key"].startswith("inputs/")
-    assert body["payload_key"].endswith("/report.pdf")
-    assert ".." not in body["payload_key"]
-    assert body["upload_url"] == "http://minio.local/signed-put"
+    assert resp.status_code == 413
+    assert "exceeds limit" in resp.json()["detail"]
+    mock_create.assert_not_called()

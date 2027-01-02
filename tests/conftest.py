@@ -8,8 +8,6 @@ from fastapi.testclient import TestClient
 # Safe fallback settings so tests can run cleanly on CI without a local .env file.
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://test:test@localhost:5432/test")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-os.environ.setdefault("S3_ACCESS_KEY", "test-access-key")
-os.environ.setdefault("S3_SECRET_KEY", "test-secret-key")
 os.environ.setdefault("WEBHOOK_SIGNING_SECRET", "test-webhook-secret")
 
 from server.db.session import get_db  # noqa: E402
@@ -27,7 +25,7 @@ def mock_db() -> MagicMock:
 
 @pytest.fixture
 def client(mock_db: MagicMock) -> Iterator[TestClient]:
-    """FastAPI TestClient with mocked DB, startup bucket check, loops, and Redis teardown."""
+    """FastAPI TestClient with mocked DB, background loops, and Redis teardown."""
 
     def _override_get_db() -> Iterator[MagicMock]:
         yield mock_db
@@ -37,7 +35,6 @@ def client(mock_db: MagicMock) -> Iterator[TestClient]:
     mock_sync_redis = MagicMock()
     try:
         with (
-            patch("server.main.ensure_buckets"),
             patch("server.main.outbox_dispatcher_loop", _noop_loop),
             patch("server.main.retry_scheduler_loop", _noop_loop),
             patch("server.main.recovery_scheduler_loop", _noop_loop),

@@ -6,7 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from server.api.schemas import WebhookDeliveryResponse, to_webhook_response
+from server.api.schemas import (
+    WebhookDeliveryResponse,
+    ensure_json_size_limit,
+    to_webhook_response,
+)
 from server.core.config import settings
 from server.db.session import get_db
 from server.services.job_service import (
@@ -16,7 +20,6 @@ from server.services.job_service import (
     list_job_attempts,
     list_job_webhooks,
 )
-from server.storage.s3 import create_presigned_download_url
 
 router = APIRouter()
 
@@ -31,11 +34,7 @@ class JobSubmitRequest(BaseModel):
     )
     payload: dict[str, Any] = Field(
         default_factory=dict,
-        description="Small JSON input data for the task",
-    )
-    payload_key: str | None = Field(
-        default=None,
-        description="Optional MinIO/S3 object key for a large input uploaded via /artifacts/upload-url",
+        description="JSON input data for the task (limited by max_payload_bytes)",
     )
     max_attempts: int = Field(
         default=3,
@@ -75,7 +74,7 @@ class JobSubmitResponse(BaseModel):
 
 
 class JobStatusResponse(BaseModel):
-    """Current job state, retry metadata, error details, and fresh presigned result URL."""
+    """Current job state, retry metadata, inline JSON result, and error details."""
 
     job_id: str
     task: str
@@ -83,9 +82,7 @@ class JobStatusResponse(BaseModel):
     attempts: int
     max_attempts: int
     next_retry_at: datetime | None = None
-    result_key: str | None = None
-    result_size_bytes: int | None = None
-    result_download_url: str | None = None
+    result: Any | None = None
     error: str | None = None
     created_at: datetime
     completed_at: datetime | None = None
@@ -112,11 +109,11 @@ def submit_job(
     db: Session = Depends(get_db),
 ) -> JobSubmitResponse:
     """Validate and atomically persist a queued job + outbox dispatch event."""
+    ensure_json_size_limit(request.payload, settings.max_payload_bytes, "payload")
     job = create_job(
         db=db,
         task_name=request.task,
         payload=request.payload,
-        payload_key=request.payload_key,
         max_attempts=request.max_attempts,
         webhook_url=request.webhook_url,
     )
@@ -128,7 +125,7 @@ def get_job_endpoint(
     job_id: UUID,
     db: Session = Depends(get_db),
 ) -> JobStatusResponse:
-    """Return live job status, error info, and a fresh presigned result URL if succeeded."""
+    """Return live job status, inline JSON result (if succeeded), and error info."""
     try:
         job = get_job(db=db, job_id=job_id)
     except JobNotFoundError as exc:
@@ -137,13 +134,6 @@ def get_job_endpoint(
             detail=str(exc),
         ) from exc
 
-    download_url = None
-    if job.status == "succeeded" and job.result_key:
-        download_url = create_presigned_download_url(
-            settings.s3_results_bucket,
-            job.result_key,
-        )
-
     return JobStatusResponse(
         job_id=str(job.id),
         task=job.task_name,
@@ -151,9 +141,7 @@ def get_job_endpoint(
         attempts=job.attempts,
         max_attempts=job.max_attempts,
         next_retry_at=job.next_retry_at,
-        result_key=job.result_key,
-        result_size_bytes=job.result_size_bytes,
-        result_download_url=download_url,
+        result=job.result,
         error=job.error,
         created_at=job.created_at,
         completed_at=job.completed_at,

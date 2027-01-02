@@ -1,8 +1,24 @@
+import json
 from datetime import datetime
+from typing import Any
 
+from fastapi import HTTPException, status
 from pydantic import BaseModel
 
 from server.db.models import WebhookDelivery
+
+
+def ensure_json_size_limit(value: Any, max_bytes: int, label: str) -> None:
+    """Reject JSON values larger than max_bytes (UTF-8 encoded) with HTTP 413."""
+    size = len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+    if size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"{label} size ({size} bytes) exceeds limit ({max_bytes} bytes). "
+                "Store large files in your app's own object storage and pass a key instead."
+            ),
+        )
 
 
 class WebhookDeliveryResponse(BaseModel):

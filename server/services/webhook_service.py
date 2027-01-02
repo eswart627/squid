@@ -14,7 +14,6 @@ from server.core.config import settings
 from server.db.models import Job, WebhookDelivery
 from server.db.session import SessionLocal
 from server.services.retry_service import calculate_backoff_seconds
-from server.storage.s3 import create_presigned_download_url
 
 
 class WebhookNotFoundError(Exception):
@@ -53,8 +52,7 @@ def enqueue_webhook_delivery(
         "job_id": str(job.id),
         "task": job.task_name,
         "status": job.status,
-        "result_key": job.result_key,
-        "result_size_bytes": job.result_size_bytes,
+        "result": job.result,
         "error": job.error,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
     }
@@ -95,14 +93,7 @@ def deliver_due_webhooks(db: Session, batch_size: int = 20) -> list[str]:
     with httpx.Client(timeout=settings.webhook_timeout_seconds) as http:
         for delivery in deliveries:
             delivery.attempts += 1
-            body = dict(delivery.payload)
-            result_key = body.get("result_key")
-            body["result_download_url"] = (
-                create_presigned_download_url(settings.s3_results_bucket, result_key)
-                if result_key
-                else None
-            )
-            raw_body = json.dumps(body).encode("utf-8")
+            raw_body = json.dumps(delivery.payload).encode("utf-8")
             timestamp = str(int(datetime.now(timezone.utc).timestamp()))
             signature = sign_webhook_payload(
                 settings.webhook_signing_secret,

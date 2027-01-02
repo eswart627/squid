@@ -22,13 +22,12 @@ class JobContext:
 
     job_id: str
     task: str
-    payload_download_url: str | None = None
 
 
 class Worker:
     """Customer-side worker process that pulls and executes Squid jobs over HTTP.
 
-    Workers need ONLY `squid_url` — no Redis credentials, no S3 keys, no boto3.
+    Workers need ONLY `squid_url` — no Redis, Postgres, or object storage credentials.
     """
 
     def __init__(
@@ -113,7 +112,7 @@ class Worker:
 
         def _beat() -> None:
             with httpx.Client(timeout=5.0) as hb_http:
-                while not stop_event.wait(interval):
+                okay stop_event.wait(interval):
                     try:
                         resp = hb_http.post(
                             f"{self.squid_url}/jobs/{job_id}/heartbeat",
@@ -150,12 +149,9 @@ class Worker:
         payload = claimed["payload"]
         lease_token = claimed["lease_token"]
         lease_duration = int(claimed.get("lease_duration_seconds", 30))
-        result_key = claimed["result_key"]
-        result_upload_url = claimed["result_upload_url"]
         ctx = JobContext(
             job_id=job_id,
             task=task_name,
-            payload_download_url=claimed.get("payload_download_url"),
         )
 
         try:
@@ -205,46 +201,31 @@ class Worker:
         if lease_lost_event.is_set():
             print(
                 f"[{self.worker_id}] Job {job_id} finished after lease was lost; "
-                "skipping result upload."
+                "skipping completion report."
             )
             return
 
-        # Skip uploading when the handler returns None (fire-and-forget tasks).
-        if result is None:
-            self._report(
-                http,
-                job_id,
-                "complete",
-                {"lease_token": lease_token, "result_key": None},
-            )
-            return
+        # Verify the return value is JSON-serializable before calling /complete.
+        if result is not None:
+            try:
+                json.dumps(result)
+            except TypeError as exc:
+                error_text = f"Non-JSON-serializable result: {exc}"
+                print(f"[{self.worker_id}] Job {job_id} failed permanently: {error_text}")
+                self._report(
+                    http,
+                    job_id,
+                    "fail",
+                    {"lease_token": lease_token, "error": error_text, "retryable": False},
+                )
+                return
 
-        # Upload result JSON directly to MinIO/S3 via the presigned PUT URL.
-        try:
-            encoded = json.dumps(result).encode("utf-8")
-            upload_resp = http.put(
-                result_upload_url,
-                content=encoded,
-                headers={"Content-Type": "application/json"},
-            )
-            upload_resp.raise_for_status()
-        except Exception as exc:
-            error_text = f"Result upload failed: {type(exc).__name__}: {exc}"
-            print(f"[{self.worker_id}] Job {job_id} failed: {error_text}")
-            self._report(
-                http,
-                job_id,
-                "fail",
-                {"lease_token": lease_token, "error": error_text, "retryable": True},
-            )
-            return
-
-        # Tell Squid only the result_key; Squid verifies HEAD in MinIO, commits PG, then XACKs.
+        # Send the JSON result directly to Squid (stored inline in Postgres JSONB).
         self._report(
             http,
             job_id,
             "complete",
-            {"lease_token": lease_token, "result_key": result_key},
+            {"lease_token": lease_token, "result": result},
         )
 
     def run(self) -> None:

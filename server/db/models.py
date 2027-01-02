@@ -3,7 +3,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    BigInteger,
     DateTime,
     ForeignKey,
     Index,
@@ -51,7 +50,6 @@ class Job(Base):
         nullable=False,
         default=dict,
     )
-    payload_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -83,8 +81,7 @@ class Job(Base):
         nullable=True,
     )
     stream_entry_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    result_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    result_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    result: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
     webhook_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

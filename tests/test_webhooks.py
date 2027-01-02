@@ -38,23 +38,23 @@ def test_enqueue_webhook_delivery_is_transactional_and_optional() -> None:
         task_name="orders.generate_invoice",
         status="succeeded",
         webhook_url="http://example.com/hook",
-        result_key="jobs/1/a.json",
-        result_size_bytes=40,
+        result={"invoice_id": "INV-1"},
         error=None,
         completed_at=datetime.now(timezone.utc),
     )
     delivery = enqueue_webhook_delivery(db, job_with_wh, "job.succeeded")
     assert isinstance(delivery, WebhookDelivery)
     assert delivery.status == "pending"
+    assert delivery.payload["result"] == {"invoice_id": "INV-1"}
     db.add.assert_called_once_with(delivery)
     db.commit.assert_not_called()
 
 
 def test_deliver_due_webhooks_handles_200_500_and_exhaustion() -> None:
     now = datetime.now(timezone.utc)
-    d_ok = SimpleNamespace(id=uuid4(), job_id=uuid4(), event_type="job.succeeded", target_url="http://ok/h", payload={"result_key": "jobs/1/a.json"}, status="pending", attempts=0, max_attempts=5, next_attempt_at=now, last_status_code=None, last_error=None, delivered_at=None)
-    d_retry = SimpleNamespace(id=uuid4(), job_id=uuid4(), event_type="job.succeeded", target_url="http://err/h", payload={"result_key": None}, status="pending", attempts=0, max_attempts=5, next_attempt_at=now, last_status_code=None, last_error=None, delivered_at=None)
-    d_fail = SimpleNamespace(id=uuid4(), job_id=uuid4(), event_type="job.failed", target_url="http://err/h", payload={"result_key": None}, status="pending", attempts=4, max_attempts=5, next_attempt_at=now, last_status_code=None, last_error=None, delivered_at=None)
+    d_ok = SimpleNamespace(id=uuid4(), job_id=uuid4(), event_type="job.succeeded", target_url="http://ok/h", payload={"result": {"ok": True}}, status="pending", attempts=0, max_attempts=5, next_attempt_at=now, last_status_code=None, last_error=None, delivered_at=None)
+    d_retry = SimpleNamespace(id=uuid4(), job_id=uuid4(), event_type="job.succeeded", target_url="http://err/h", payload={"result": None}, status="pending", attempts=0, max_attempts=5, next_attempt_at=now, last_status_code=None, last_error=None, delivered_at=None)
+    d_fail = SimpleNamespace(id=uuid4(), job_id=uuid4(), event_type="job.failed", target_url="http://err/h", payload={"result": None}, status="pending", attempts=4, max_attempts=5, next_attempt_at=now, last_status_code=None, last_error=None, delivered_at=None)
     db = MagicMock()
     db.execute.return_value.scalars.return_value.all.return_value = [d_ok, d_retry, d_fail]
 
@@ -63,10 +63,7 @@ def test_deliver_due_webhooks_handles_200_500_and_exhaustion() -> None:
         assert headers["X-Squid-Event-Id"]
         return MagicMock(status_code=200 if "ok" in url else 500)
 
-    with (
-        patch("server.services.webhook_service.create_presigned_download_url", return_value="http://minio/signed"),
-        patch("server.services.webhook_service.httpx.Client") as mock_cls,
-    ):
+    with patch("server.services.webhook_service.httpx.Client") as mock_cls:
         mock_cls.return_value.__enter__.return_value.post.side_effect = fake_post
         delivered = deliver_due_webhooks(db)
 

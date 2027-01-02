@@ -3,9 +3,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
-from fastapi.concurrency import run_in_threadpool
 
-from server.api.artifacts import router as artifacts_router
 from server.api.jobs import router as jobs_router
 from server.api.webhooks import router as webhooks_router
 from server.api.workers import router as workers_router
@@ -14,13 +12,11 @@ from server.services.outbox_service import outbox_dispatcher_loop
 from server.services.recovery_service import recovery_scheduler_loop
 from server.services.retry_service import retry_scheduler_loop
 from server.services.webhook_service import webhook_dispatcher_loop
-from server.storage.s3 import ensure_buckets
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
-    """Run one-time startup setup, manage background loops, and close clients cleanly."""
-    await run_in_threadpool(ensure_buckets)
+    """Manage background loops and close Redis clients cleanly on shutdown."""
     bg_tasks = [
         asyncio.create_task(outbox_dispatcher_loop()),
         asyncio.create_task(retry_scheduler_loop()),
@@ -45,7 +41,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.include_router(artifacts_router)
 app.include_router(jobs_router)
 app.include_router(workers_router)
 app.include_router(webhooks_router)

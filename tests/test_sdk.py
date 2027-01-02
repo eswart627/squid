@@ -22,7 +22,7 @@ def test_task_registry_rules() -> None:
         reg.get("orders.missing")
 
 
-def test_worker_skips_upload_on_none_and_supports_ctx() -> None:
+def test_worker_reports_json_result_none_and_supports_ctx() -> None:
     worker = Worker("http://squid.local")
 
     @worker.task("orders.email")
@@ -44,15 +44,12 @@ def test_worker_skips_upload_on_none_and_supports_ctx() -> None:
             "task": "orders.email",
             "payload": {},
             "lease_token": ltok,
-            "result_key": f"jobs/{jid}/{ltok}.json",
-            "result_upload_url": "http://minio/put",
         },
     )
     http.put.assert_not_called()
-    assert http.post.call_args.kwargs["json"]["result_key"] is None
+    assert http.post.call_args.kwargs["json"] == {"lease_token": ltok, "result": None}
 
     http.reset_mock()
-    http.put.return_value = MagicMock(status_code=200)
     worker._execute_claimed_job(
         http,
         {
@@ -60,11 +57,13 @@ def test_worker_skips_upload_on_none_and_supports_ctx() -> None:
             "task": "orders.with_ctx",
             "payload": {"order_id": 7},
             "lease_token": ltok,
-            "result_key": f"jobs/{jid}/{ltok}.json",
-            "result_upload_url": "http://minio/put",
         },
     )
-    http.put.assert_called_once()
+    http.put.assert_not_called()
+    assert http.post.call_args.kwargs["json"] == {
+        "lease_token": ltok,
+        "result": {"job_id": jid, "order_id": 7},
+    }
 
 
 def test_worker_retryable_flags() -> None:
@@ -78,8 +77,17 @@ def test_worker_retryable_flags() -> None:
     def temp(_payload: dict) -> None:
         raise RuntimeError("blip")
 
+    @worker.task("bad.return")
+    def bad_return(_payload: dict) -> bytes:
+        return b"raw-pdf-bytes"
+
     jid, ltok = str(uuid4()), str(uuid4())
-    for task_name, expected in [("missing.task", False), ("perm.fail", False), ("temp.fail", True)]:
+    for task_name, expected in [
+        ("missing.task", False),
+        ("perm.fail", False),
+        ("temp.fail", True),
+        ("bad.return", False),
+    ]:
         http = MagicMock()
         http.post.return_value = MagicMock(status_code=200, is_error=False, json=lambda: {"status": "failed"})
         worker._execute_claimed_job(
@@ -89,14 +97,12 @@ def test_worker_retryable_flags() -> None:
                 "task": task_name,
                 "payload": {},
                 "lease_token": ltok,
-                "result_key": "k",
-                "result_upload_url": "http://minio/put",
             },
         )
         assert http.post.call_args.kwargs["json"]["retryable"] is expected
 
 
-def test_worker_stops_and_skips_upload_on_lost_lease() -> None:
+def test_worker_stops_and_skips_complete_on_lost_lease() -> None:
     worker = Worker("http://squid.local")
 
     @worker.task("slow.task")
@@ -115,11 +121,8 @@ def test_worker_stops_and_skips_upload_on_lost_lease() -> None:
                 "payload": {},
                 "lease_token": str(uuid4()),
                 "lease_duration_seconds": 1,
-                "result_key": "k",
-                "result_upload_url": "http://minio/put",
             },
         )
-    http.put.assert_not_called()
     http.post.assert_not_called()
 
 
@@ -131,19 +134,13 @@ def test_squid_client_submit_get_result_and_errors() -> None:
         post_resp = MagicMock()
         post_resp.json.return_value = {"job_id": jid, "status": "queued"}
         mock_cls.return_value.__enter__.return_value.post.return_value = post_resp
-        out = client.submit("orders.a", {"x": 1}, payload_key="inputs/1/a", webhook_url="http://hook")
+        out = client.submit("orders.a", {"x": 1}, webhook_url="http://hook")
     assert out == jid
 
-    with (
-        patch.object(client, "get_job", return_value={"status": "succeeded", "result_download_url": "http://minio/get"}),
-        patch("squid.client.httpx.Client") as mock_cls,
-    ):
-        dl = MagicMock()
-        dl.json.return_value = {"invoice_id": "INV-1"}
-        mock_cls.return_value.__enter__.return_value.get.return_value = dl
+    with patch.object(client, "get_job", return_value={"status": "succeeded", "result": {"invoice_id": "INV-1"}}):
         assert client.wait_for_result(jid) == {"invoice_id": "INV-1"}
 
-    with patch.object(client, "get_job", return_value={"status": "succeeded", "result_download_url": None}):
+    with patch.object(client, "get_job", return_value={"status": "succeeded", "result": None}):
         assert client.get_result(jid) is None
 
     with patch.object(client, "get_job", return_value={"status": "failed", "error": "bad task"}):

@@ -9,10 +9,7 @@ class JobFailedError(RuntimeError):
 
 
 class SquidClient:
-    """Thin HTTP-only client for submitting Squid jobs and fetching results.
-
-    Hides MinIO/S3 presigned URLs so callers work with normal Python values.
-    """
+    """Thin HTTP-only client for submitting Squid jobs and fetching JSON results."""
 
     def __init__(self, squid_url: str, timeout: float = 10.0) -> None:
         self.squid_url = squid_url.rstrip("/")
@@ -22,13 +19,10 @@ class SquidClient:
         self,
         task: str,
         payload: dict[str, Any] | None = None,
-        payload_key: str | None = None,
         webhook_url: str | None = None,
     ) -> str:
         """Submit a background job and return its job_id."""
         body: dict[str, Any] = {"task": task, "payload": payload or {}}
-        if payload_key is not None:
-            body["payload_key"] = payload_key
         if webhook_url is not None:
             body["webhook_url"] = webhook_url
 
@@ -45,7 +39,7 @@ class SquidClient:
             return response.json()
 
     def get_result(self, job_id: str) -> Any:
-        """Fetch and parse the result JSON for a succeeded job (None if no artifact)."""
+        """Fetch the JSON result for a succeeded job (None if the task returned None)."""
         job = self.get_job(job_id)
         status = job["status"]
         if status == "failed":
@@ -53,14 +47,7 @@ class SquidClient:
         if status != "succeeded":
             raise RuntimeError(f"Job {job_id} is not finished (status: {status})")
 
-        download_url = job.get("result_download_url")
-        if not download_url:
-            return None
-
-        with httpx.Client(timeout=self.timeout) as http:
-            response = http.get(download_url)
-            response.raise_for_status()
-            return response.json()
+        return job.get("result")
 
     def wait_for_result(
         self,
@@ -68,18 +55,12 @@ class SquidClient:
         poll_interval: float = 0.5,
         timeout: float = 30.0,
     ) -> Any:
-        """Poll GET /jobs/{job_id} until the job finishes, then return its result."""
+        """Poll GET /jobs/{job_id} until the job finishes, then return its JSON result."""
         deadline = time.monotonic() + timeout
         while True:
             job = self.get_job(job_id)
             if job["status"] == "succeeded":
-                download_url = job.get("result_download_url")
-                if not download_url:
-                    return None
-                with httpx.Client(timeout=self.timeout) as http:
-                    response = http.get(download_url)
-                    response.raise_for_status()
-                    return response.json()
+                return job.get("result")
             if job["status"] == "failed":
                 raise JobFailedError(job.get("error") or f"Job {job_id} failed")
             if time.monotonic() >= deadline:

@@ -2,7 +2,7 @@ import time
 
 from squid import JobContext, NonRetryableError, Worker
 
-# Only squid_url is needed! No Redis credentials, no S3 keys, no boto3.
+# Only squid_url is needed! No Redis or Postgres credentials required.
 worker = Worker(squid_url="http://127.0.0.1:8000")
 
 # Tracks in-memory failure counts per job_id purely for testing Stage 7 retries.

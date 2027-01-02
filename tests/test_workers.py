@@ -12,13 +12,12 @@ from server.services.job_service import (
 )
 
 
-def _fake_claimed_job(job_id, lease_token, payload_key=None):
+def _fake_claimed_job(job_id, lease_token):
     now = datetime.now(timezone.utc)
     return SimpleNamespace(
         id=job_id,
         task_name="orders.generate_invoice",
         payload={"order_id": 1},
-        payload_key=payload_key,
         lease_token=lease_token,
         lease_expires_at=now + timedelta(seconds=30),
     )
@@ -26,18 +25,14 @@ def _fake_claimed_job(job_id, lease_token, payload_key=None):
 
 def test_claim_job_responses(client: TestClient) -> None:
     jid, ltok = uuid4(), uuid4()
-    claimed = _fake_claimed_job(jid, ltok, payload_key="inputs/a/file.pdf")
-    with (
-        patch("server.api.workers.claim_job", return_value=claimed),
-        patch("server.api.workers.create_presigned_download_url", return_value="http://minio/get"),
-        patch("server.api.workers.create_presigned_upload_url", return_value="http://minio/put"),
-    ):
+    claimed = _fake_claimed_job(jid, ltok)
+    with patch("server.api.workers.claim_job", return_value=claimed):
         resp = client.post(f"/jobs/{jid}/claim", json={"worker_id": "w1"})
     assert resp.status_code == 200
     body = resp.json()
     assert body["lease_token"] == str(ltok)
-    assert body["payload_download_url"] == "http://minio/get"
-    assert body["result_upload_url"] == "http://minio/put"
+    assert body["payload"] == {"order_id": 1}
+    assert "result_upload_url" not in body
 
     with patch("server.api.workers.claim_job", side_effect=JobNotFoundError("missing")):
         assert client.post(f"/jobs/{uuid4()}/claim", json={"worker_id": "w1"}).status_code == 404
@@ -68,12 +63,9 @@ def test_poll_next_job_empty_and_claimed(client: TestClient) -> None:
             "job_id": str(jid),
             "task": "orders.generate_invoice",
             "payload": {"order_id": 1},
-            "payload_download_url": None,
             "lease_token": str(ltok),
             "lease_expires_at": claimed.lease_expires_at.isoformat(),
             "lease_duration_seconds": 30,
-            "result_key": f"jobs/{jid}/{ltok}.json",
-            "result_upload_url": "http://minio/put",
         }
         resp = client.post("/workers/poll", json={"worker_id": "w1", "wait_seconds": 2})
     assert resp.status_code == 200
@@ -98,28 +90,25 @@ def test_heartbeat_endpoint(client: TestClient) -> None:
         assert client.post(f"/jobs/{uuid4()}/heartbeat", json={"lease_token": str(ltok)}).status_code == 404
 
 
-def test_complete_job_validates_key_object_and_acks_after_commit(
+def test_complete_job_enforces_size_limit_and_acks_after_commit(
     client: TestClient,
 ) -> None:
     jid, ltok = uuid4(), uuid4()
-    good_key = f"jobs/{jid}/{ltok}.json"
 
-    # Mismatched result_key -> 400
-    resp = client.post(
-        f"/jobs/{jid}/complete",
-        json={"lease_token": str(ltok), "result_key": "jobs/wrong/key.json"},
-    )
-    assert resp.status_code == 400
-
-    # Object missing in MinIO -> 400
-    with patch("server.api.workers.get_object_size", return_value=None):
+    # Oversized result -> 413 without committing or XACKing
+    with (
+        patch("server.api.workers.complete_job") as mock_complete,
+        patch("server.api.workers.ack_job") as mock_ack,
+    ):
         resp = client.post(
             f"/jobs/{jid}/complete",
-            json={"lease_token": str(ltok), "result_key": good_key},
+            json={"lease_token": str(ltok), "result": {"data": "x" * 300_000}},
         )
-    assert resp.status_code == 400
+    assert resp.status_code == 413
+    mock_complete.assert_not_called()
+    mock_ack.assert_not_called()
 
-    # Happy path -> commit before XACK
+    # Happy path with JSON result -> commit before XACK
     order: list[str] = []
 
     def fake_complete(**_kwargs):
@@ -127,32 +116,31 @@ def test_complete_job_validates_key_object_and_acks_after_commit(
         return SimpleNamespace(id=jid, status="succeeded", stream_entry_id="10-0")
 
     with (
-        patch("server.api.workers.get_object_size", return_value=42),
-        patch("server.api.workers.complete_job", side_effect=fake_complete),
+        patch("server.api.workers.complete_job", side_effect=fake_complete) as mock_complete,
         patch("server.api.workers.ack_job", side_effect=lambda eid: order.append(f"ack:{eid}")),
     ):
         resp = client.post(
             f"/jobs/{jid}/complete",
-            json={"lease_token": str(ltok), "result_key": good_key},
+            json={"lease_token": str(ltok), "result": {"invoice_id": "INV-1"}},
         )
     assert resp.status_code == 200
+    assert mock_complete.call_args.kwargs["result"] == {"invoice_id": "INV-1"}
     assert order == ["commit", "ack:10-0"]
 
-    # Optional result_key=None skips MinIO HEAD
+    # Optional result=None succeeds cleanly
     with (
-        patch("server.api.workers.get_object_size") as mock_head,
         patch(
             "server.api.workers.complete_job",
             return_value=SimpleNamespace(id=jid, status="succeeded", stream_entry_id="11-0"),
-        ),
+        ) as mock_complete,
         patch("server.api.workers.ack_job") as mock_ack,
     ):
         resp = client.post(
             f"/jobs/{jid}/complete",
-            json={"lease_token": str(ltok), "result_key": None},
+            json={"lease_token": str(ltok), "result": None},
         )
     assert resp.status_code == 200
-    mock_head.assert_not_called()
+    assert mock_complete.call_args.kwargs["result"] is None
     mock_ack.assert_called_once_with("11-0")
 
 

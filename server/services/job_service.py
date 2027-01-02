@@ -27,7 +27,6 @@ def create_job(
     db: Session,
     task_name: str,
     payload: dict[str, Any],
-    payload_key: str | None = None,
     max_attempts: int = 3,
     webhook_url: str | None = None,
 ) -> Job:
@@ -37,7 +36,6 @@ def create_job(
         id=job_id,
         task_name=task_name,
         payload=payload,
-        payload_key=payload_key,
         status="queued",
         attempts=0,
         max_attempts=max_attempts,
@@ -173,8 +171,7 @@ def complete_job(
     db: Session,
     job_id: UUID,
     lease_token: UUID,
-    result_key: str | None = None,
-    result_size_bytes: int | None = None,
+    result: Any | None = None,
 ) -> Job:
     """Mark a running job and its active attempt as succeeded."""
     now = datetime.now(timezone.utc)
@@ -189,8 +186,7 @@ def complete_job(
             status="succeeded",
             next_retry_at=None,
             lease_expires_at=None,
-            result_key=result_key,
-            result_size_bytes=result_size_bytes,
+            result=result,
             error=None,
             completed_at=now,
         )

@@ -8,6 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
+from server.api.schemas import ensure_json_size_limit
 from server.core.config import settings
 from server.db.models import Job
 from server.db.session import SessionLocal, get_db
@@ -20,12 +21,6 @@ from server.services.job_service import (
     complete_job,
     fail_job,
     heartbeat_job,
-)
-from server.storage.s3 import (
-    create_presigned_download_url,
-    create_presigned_upload_url,
-    get_object_size,
-    result_object_key,
 )
 
 router = APIRouter()
@@ -66,17 +61,14 @@ class JobClaimRequest(BaseModel):
 
 
 class JobClaimResponse(BaseModel):
-    """Job details, lease token, and presigned artifact URLs for the worker."""
+    """Job details and lease token handed to the claiming worker."""
 
     job_id: str
     task: str
     payload: dict[str, Any]
-    payload_download_url: str | None = None
     lease_token: str
     lease_expires_at: datetime | None = None
     lease_duration_seconds: int
-    result_key: str
-    result_upload_url: str
 
 
 class JobHeartbeatRequest(BaseModel):
@@ -93,10 +85,10 @@ class JobHeartbeatResponse(BaseModel):
 
 
 class JobCompleteRequest(BaseModel):
-    """Report sent by a worker when a task succeeds (result_key is optional for None returns)."""
+    """Report sent by a worker when a task succeeds (result is optional JSON)."""
 
     lease_token: UUID
-    result_key: str | None = Field(default=None, min_length=1)
+    result: Any | None = None
 
 
 class JobFailRequest(BaseModel):
@@ -126,28 +118,13 @@ class JobTransitionResponse(BaseModel):
 
 
 def _build_claim_response(job: Job) -> JobClaimResponse:
-    payload_download_url = None
-    if job.payload_key:
-        payload_download_url = create_presigned_download_url(
-            settings.s3_inputs_bucket,
-            job.payload_key,
-        )
-    res_key = result_object_key(str(job.id), str(job.lease_token))
-    res_upload_url = create_presigned_upload_url(
-        settings.s3_results_bucket,
-        res_key,
-        content_type="application/json",
-    )
     return JobClaimResponse(
         job_id=str(job.id),
         task=job.task_name,
         payload=job.payload,
-        payload_download_url=payload_download_url,
         lease_token=str(job.lease_token),
         lease_expires_at=job.lease_expires_at,
         lease_duration_seconds=settings.lease_duration_seconds,
-        result_key=res_key,
-        result_upload_url=res_upload_url,
     )
 
 
@@ -270,30 +247,16 @@ def complete_job_endpoint(
     request: JobCompleteRequest,
     db: Session = Depends(get_db),
 ) -> JobTransitionResponse:
-    """Verify optional result artifact in MinIO/S3, commit Postgres, then XACK."""
-    size_bytes: int | None = None
-    if request.result_key is not None:
-        expected_key = result_object_key(str(job_id), str(request.lease_token))
-        if request.result_key != expected_key:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"result_key does not match expected key '{expected_key}'",
-            )
-
-        size_bytes = get_object_size(settings.s3_results_bucket, request.result_key)
-        if size_bytes is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Result object '{request.result_key}' was not found in storage",
-            )
+    """Validate JSON result size, commit Postgres, then XACK."""
+    if request.result is not None:
+        ensure_json_size_limit(request.result, settings.max_result_bytes, "result")
 
     try:
         job = complete_job(
             db=db,
             job_id=job_id,
             lease_token=request.lease_token,
-            result_key=request.result_key,
-            result_size_bytes=size_bytes,
+            result=request.result,
         )
     except JobNotFoundError as exc:
         raise HTTPException(

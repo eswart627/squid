@@ -1,15 +1,33 @@
 services:
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+  postgres:
+    image: postgres:16-alpine
     ports:
-      - "9000:9000" # S3-compatible API
-      - "9001:9001" # Web console
+      - "5432:5432"
     environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
+      POSTGRES_USER: ${POSTGRES_USER:-squid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-squid}
+      POSTGRES_DB: ${POSTGRES_DB:-squid}
     volumes:
-      - minio_data:/data
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-squid} -d ${POSTGRES_DB:-squid}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
-  minio_data:
+  postgres_data:
+  redis_data:

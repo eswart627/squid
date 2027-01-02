@@ -11,14 +11,9 @@ class Settings(BaseSettings):
     redis_stream_name: str = "jobs"
     redis_consumer_group: str = "workers"
 
-    # S3-compatible object storage (MinIO locally; S3 / R2 / GCS in production).
-    s3_endpoint_url: str = "http://localhost:9000"
-    s3_access_key: str
-    s3_secret_key: str
-    s3_inputs_bucket: str = "squid-inputs"
-    s3_results_bucket: str = "squid-results"
-    s3_region: str = "us-east-1"
-    s3_presign_expires_seconds: int = 900
+    # Hard JSON size caps (in UTF-8 bytes) — store large files in your own app storage.
+    max_payload_bytes: int = 262_144
+    max_result_bytes: int = 262_144
 
     # Retry scheduler defaults (exponential backoff with equal jitter).
     retry_base_delay_seconds: float = 2.0

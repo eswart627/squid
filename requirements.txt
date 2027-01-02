@@ -6,4 +6,3 @@ alembic
 pydantic-settings
 psycopg[binary]
 redis
-boto3
